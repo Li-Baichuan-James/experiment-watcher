@@ -1,0 +1,4 @@
+interface:
+  display_name: "科研实验自动唤醒"
+  short_description: "在后台监控长时间实验，完成或异常后唤醒原对话并分析、推进下一步"
+  default_prompt: "用 $experiment-watcher 为本次实验设置后台监控，完成后在原对话分析结果并推进授权范围内的下一步。"
