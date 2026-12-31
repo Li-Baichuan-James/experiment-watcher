@@ -1,23 +1,29 @@
-"""Finite, local macOS experiment watcher. Run from one stable project directory."""
+"""Finite, local macOS/Windows experiment watcher. Run from one stable project directory."""
 import argparse
 import datetime
-import fcntl
+from contextlib import contextmanager
+import importlib.util
 import hashlib
 import json
 import math
 import os
 from pathlib import Path
-import plistlib
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
 import uuid
 
-ROOT = Path.home() / "Library/Logs/ExperimentWatcher"
-DOMAIN = f"gui/{os.getuid()}"
+# Isolated workers (-I) load only their own platform snapshot.
+PLATFORM = {"darwin": "macos", "win32": "windows"}.get(sys.platform)
+if not PLATFORM:
+    raise SystemExit("Supported hosts: macOS and native Windows")
+BACKEND = Path(__file__).resolve().parent / "platforms" / (PLATFORM + ".py")
+spec = importlib.util.spec_from_file_location("watch_platform", BACKEND)
+backend = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(backend)
+ROOT = backend.ROOT
 STATES = {"running", "complete", "failed", "stalled", "unknown"}
 
 
@@ -28,7 +34,7 @@ def log(text):
 def identity(job):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", job):
         raise SystemExit("Invalid job ID")
-    key = hashlib.sha256(os.fsencode(Path.cwd()) + b"\0" + job.encode()).hexdigest()[:20]
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(Path.cwd()))) + b"\0" + job.encode()).hexdigest()[:20]
     return ROOT / (job + "-" + key), "local.experiment.wake." + key
 
 
@@ -67,7 +73,8 @@ def probe(path, timeout, strict=False):
         try:
             data = p.communicate(timeout=timeout)[0].strip()
         except subprocess.TimeoutExpired:
-            os.killpg(p.pid, signal.SIGKILL)
+            backend.kill_probe(p)
+            p.stdout.close()
             p.wait()
             if strict:
                 raise SystemExit("Probe timed out")
@@ -100,10 +107,21 @@ def receipt(path, start, marker):
     return False
 
 
+@contextmanager
+def locked(path):
+    with path.open("a+b") as handle:
+        try:
+            backend.lock(handle)
+        except OSError:
+            raise SystemExit("Watcher busy. Check status.") from None
+        yield
+
+
 def notify():
-    subprocess.run(["/usr/bin/osascript", "-e",
-                    'display notification "请核对原对话队列及 ExperimentWatcher 日志" with title "实验唤醒未确认"'],
-                   capture_output=True, timeout=20)
+    try:
+        backend.notify()
+    except (OSError, subprocess.SubprocessError):
+        log("Local notification failed")
 
 
 def deliver(folder, config, event):
@@ -118,8 +136,11 @@ def deliver(folder, config, event):
     if config["simulation"]:
         msg = f"本机模拟实验已结束。仅回复 {marker}，不要调用工具。"
     # Start a new generation only after a previous receipt was checked by the operator.
-    with (folder / "dispatch").open("x") as f:
-        f.write(marker + " " + event)
+    with locked(folder / "gate"):
+        if (folder / "cancel").exists():
+            return
+        with (folder / "dispatch").open("x") as f:
+            f.write(marker + " " + event)
     log(f"dispatch {marker} {event}")
     # Only retry a definite rejection. Timeouts, signals and partial receipts are ambiguous.
     for attempt, delay in enumerate((0, 5, 20), 1):
@@ -131,8 +152,10 @@ def deliver(folder, config, event):
         save(folder, delivery="sending", marker=marker, attempts=attempt)
         queue_id = None
         try:
-            p = subprocess.run([config["cli"], "queue", "--thread", thread, "--message", msg],
-                               capture_output=True, timeout=45)
+            command = [config["cli"], "queue", "--thread", thread, "--message", msg]
+            if config.get("resume"):
+                command.append("--resume")
+            p = subprocess.run(command, capture_output=True, timeout=45)
             match = re.search(rb"Queued message ([0-9a-f-]{36})", p.stdout)
             queue_id = match[1].decode() if match else None
             result = "queued" if p.returncode == 0 or queue_id else "uncertain"
@@ -161,10 +184,8 @@ def deliver(folder, config, event):
             return
         if i == 12:
             try:
-                r = subprocess.run(["/usr/bin/open", "-g", "-a", "ChatGPT", "codex://threads/" + thread],
-                                   capture_output=True, timeout=20)
-                log(f"open thread exit={r.returncode}")
-            except (OSError, subprocess.TimeoutExpired):
+                backend.open_thread(thread)
+            except (OSError, subprocess.SubprocessError):
                 log("open failed")
         time.sleep(5)
     save(folder, delivery="unconfirmed")
@@ -173,14 +194,16 @@ def deliver(folder, config, event):
 
 
 def worker(folder):
-    with (folder / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with locked(folder / "lock"):
         cfg = json.loads((folder / "config.json").read_text())
         last = None
         first = cfg["initial"]
         since = time.time()
         deadline = cfg["deadline"]
+        cancel = folder / "cancel"
         while time.time() < deadline:
+            if cancel.exists():
+                return
             state = first or probe(folder / "probe.py", cfg["timeout"])
             first = None
             now = time.time()
@@ -190,16 +213,16 @@ def worker(folder):
             save(folder, last_check=int(now), status=state)
             if state in {"complete", "failed"} or (state == "stalled" and now - since >= cfg["grace"]):
                 break
-            time.sleep(max(0, min(cfg["interval"], deadline - time.time())))
+            until = min(deadline, time.time() + cfg["interval"])
+            while time.time() < until:
+                if cancel.exists():
+                    return
+                time.sleep(max(0, min(2 if PLATFORM == "windows" else cfg["interval"], until - time.time())))
         else:
             state = "timeout"
         save(folder, status=state, delivery="pending")
         deliver(folder, cfg, state)
         log("finished")
-
-
-def active(label):
-    return subprocess.run(["launchctl", "print", DOMAIN + "/" + label], capture_output=True).returncode == 0
 
 
 def install(args, folder, label):
@@ -211,9 +234,8 @@ def install(args, folder, label):
         raise SystemExit("codex not found")
     path = transcript(thread)
     folder.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with (folder / "install.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if active(label) or (folder / "dispatch").exists():
+    with locked(folder / "install.lock"):
+        if backend.active(folder, label) or (folder / "dispatch").exists():
             raise SystemExit("Already registered or dispatched. Check status.")
         cfg = folder / "config.json"
         if cfg.exists() and json.loads(cfg.read_text())["thread"] != thread:
@@ -230,21 +252,19 @@ def install(args, folder, label):
         initial = probe(folder / "probe.py", args.timeout, strict=True)
         start = int(time.time())
         deadline = time.time() + args.hours * 3600
+        (folder / "cancel").unlink(missing_ok=True)
+        (folder / "platforms").mkdir(exist_ok=True)
+        shutil.copyfile(BACKEND, folder / "platforms" / BACKEND.name)
         shutil.copyfile(__file__, folder / "runner.py")
         cfg.write_text(json.dumps(dict(job=args.job, thread=thread, transcript=str(path), cli=cli,
                                        deadline=deadline, initial=initial, interval=args.interval,
+                                       resume=PLATFORM == "windows" and b"--resume" in help_text,
                                        grace=args.grace, timeout=args.timeout, simulation=args.simulation)))
-        plist = folder / "once.plist"
-        config = dict(Label=label, ProgramArguments=[sys.executable, "-IB", str(folder / "runner.py"),
-                      "_worker", args.job], WorkingDirectory=str(Path.cwd()), RunAtLoad=True,
-                      KeepAlive=False, LaunchOnlyOnce=True, EnvironmentVariables={"HOME": str(Path.home()),
-                      "PATH": os.environ["PATH"], "CODEX_HOME": str(path.parents[4])},
-                      StandardOutPath=str(folder / "events.log"), StandardErrorPath=str(folder / "errors.log"))
-        plist.write_bytes(plistlib.dumps(config))
+        command = [sys.executable, "-IB", str(folder / "runner.py"), "_worker", args.job]
         save(folder, job=args.job, thread=thread, started_at=start, deadline=int(deadline),
              last_check=start, status=initial, delivery="waiting", attempts=0)
         try:
-            subprocess.run(["launchctl", "bootstrap", DOMAIN, str(plist)], check=True)
+            backend.start(folder, label, command, path.parents[4])
         except (OSError, subprocess.CalledProcessError):
             save(folder, delivery="not_started")
             raise
@@ -283,14 +303,18 @@ def main():
         if data["thread"] != thread_id():
             raise SystemExit("This job belongs to another thread")
         if args.cmd == "cancel":
-            if (folder / "dispatch").exists():
-                raise SystemExit("Dispatch reserved, check queue first")
-            subprocess.run(["launchctl", "bootout", DOMAIN + "/" + label], check=True)
-            if (folder / "state.json").exists() and not (folder / "dispatch").exists():
-                save(folder, delivery="cancelled")
+            with locked(folder / "install.lock"):
+                with locked(folder / "gate"):
+                    if (folder / "dispatch").exists():
+                        raise SystemExit("Dispatch reserved, check queue first")
+                    (folder / "cancel").touch()
+                if backend.active(folder, label):
+                    backend.stop(folder, label)
+                if (folder / "state.json").exists():
+                    save(folder, delivery="cancelled")
             print("Watcher stopped. Training unchanged.")
         else:
-            print(folder, "registered", active(label), "target", data["thread"],
+            print(folder, "registered", backend.active(folder, label), "target", data["thread"],
                   "deadline", datetime.datetime.fromtimestamp(data["deadline"]).astimezone())
             state = folder / "state.json"
             if state.exists():
