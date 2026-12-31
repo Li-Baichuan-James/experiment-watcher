@@ -229,7 +229,17 @@ def install(args, folder, label):
     if not math.isfinite(args.hours) or args.hours <= 0 or min(args.interval, args.timeout, args.grace) <= 0:
         raise SystemExit("Use finite positive durations")
     thread = thread_id()
-    cli = shutil.which("codex")
+    # Resolve against PATH only. Windows may otherwise select a project-local
+    # codex.cmd before the installed CLI, or return a relative path.
+    cli = None
+    for entry in os.get_exec_path():
+        directory = Path(entry.strip('"'))
+        if directory.is_absolute():
+            names = ("codex.exe", "codex.cmd", "codex.bat") if PLATFORM == "windows" else ("codex",)
+            cli = next((str(directory / name) for name in names
+                        if (directory / name).is_file() and os.access(directory / name, os.X_OK)), None)
+            if cli:
+                break
     if not cli:
         raise SystemExit("codex not found")
     path = transcript(thread)
