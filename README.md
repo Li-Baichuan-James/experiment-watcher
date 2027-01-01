@@ -1,8 +1,14 @@
 # Experiment Watcher
 
-训练要跑一整晚，怎样让 Codex 在结果出来时回到原对话，接着分析？
+**简体中文** · [English](README.en.md)　|　macOS · Windows · Python 3.9+ · [MIT](LICENSE)
 
-Experiment Watcher 是一个面向 macOS 和原生 Windows 的轻量 Codex Skill。每批任务只启动一个临时后台进程。等待时由 Python 定期检查结果，无需模型轮询。实验完成、失败、持续停滞或到达截止时间时，它向负责实验的原对话发送一条提醒，随后核对回执并退出。收到提醒后，模型处理消息会正常消耗 Token。
+**训练跑完，让 Codex 回到原对话继续分析。** 等待期间，Python 在后台检查实验状态，不调用模型。Codex 收到提醒并开始分析后，会正常消耗 Token。
+
+![模拟训练完成后，Watcher 通知原对话，Codex 对比基线并给出准确率差值](docs/demo-zh.gif)
+
+*动图使用模拟数据并压缩了等待时间。进度曲线仅用于说明流程，工具本身无需打开仪表盘。*
+
+Experiment Watcher 是一个独立的 Codex Skill。每批实验只启动一个临时进程。训练结束、失败、持续停滞或达到截止时间时，它通过 `codex queue` 向负责这批实验的对话投递提醒，核对回执后退出。后续分析和实验仍受原有授权限制。
 
 ## 使用前确认
 
@@ -13,11 +19,13 @@ Experiment Watcher 是一个面向 macOS 和原生 Windows 的轻量 Codex Skill
 
 ## 安装
 
-在能访问本仓库的电脑上选一个平台执行一次。已有同名 Skill 时先核对版本，避免覆盖。
+在运行 Codex 的电脑上安装 Git，按系统选择一组命令。以下示例使用默认的 `~/.codex` 目录，自定义了 `CODEX_HOME` 时请相应调整。已有同名 Skill 时先核对版本，避免覆盖。
 
 **macOS**
 
 ```bash
+python3 --version
+codex queue --help
 mkdir -p "$HOME/.codex/skills"
 git clone https://github.com/Li-Baichuan-James/experiment-watcher.git "$HOME/.codex/skills/experiment-watcher"
 ```
@@ -32,9 +40,19 @@ python --version
 codex queue --help
 ```
 
-新开一个本地 Codex 对话，试着这样说：
+## 一分钟试用，无需 GPU
 
-> 用 $experiment-watcher 监控这批训练。先检查是否已有监控。请根据训练脚本和结果目录写一个只读探针，确认所有任务成功退出且指标文件齐全后，回到本对话汇总结果。失败时先诊断，不要自动重跑。
+新开一个本地 Codex 对话，粘贴下面的指令。此次试用会向该对话投递一条真实的测试消息。
+
+> 请在一个新的临时目录中，用 `$experiment-watcher` 自带的 examples/demo.py 挂载一次模拟监控。使用唯一任务 ID，加 --simulation --hours 0.1 --interval 10。首检应为 running。安排一个独立后台任务在 60 秒后在该目录创建 .demo-complete 文件。告诉我目录和任务 ID，随即结束本轮，等原对话收到 EW- 开头的回执标记。不要启动训练。
+
+如果无需手动再发消息就看到了包含同一标记的 **Codex 回复**，说明这次唤醒成功。若只看到排队消息，检查桌面端是否打开、CLI 是否与桌面端共用会话目录，以及下方的投递状态。
+
+## 用在自己的实验上
+
+在负责训练的本地 Codex 对话中发送以下请求，按需修改成功条件和下一步操作。
+
+> 用 `$experiment-watcher` 监控这批训练。先检查是否已有监控。请根据训练脚本和结果目录写一个只读探针，确认所有任务成功退出且指标文件齐全后，回到本对话汇总结果。失败时先诊断，不要自动重跑。
 
 每个实验的完成条件由负责它的 Agent 判断。监控工具只接收一个状态词，具体约定见 [SKILL.md](SKILL.md)。请先检查探针源码，探针会以当前用户权限运行，Python 隔离模式不提供安全沙箱。
 
@@ -47,11 +65,11 @@ codex queue --help
 
 [统一入口](scripts/watch.py) 自动选择平台，共用探针协议、截止时间、重试和回执逻辑。请保留整个目录。启动时会复制平台模块和探针，运行中的监控继续使用自己的副本。
 
-Windows 版为试验性支持。CLI 帮助中有 `--resume` 时会请求恢复会话。该选项依赖可用的 Codex 后台进程，入队成功仍可能恢复失败。请确保 CLI 和桌面端使用同一用户和会话目录。某些终端或沙箱会在命令结束时清理子进程。首次使用前，务必在目标 App 中做一次下面的真实唤醒演示，确认结束本轮后仍能收到新回复。自动化测试使用模拟 CLI，不验证桌面端。
+Windows 版为试验性支持。CLI 帮助中有 `--resume` 时会请求恢复会话。该选项依赖可用的 Codex 后台进程，入队成功仍可能恢复失败。请确保 CLI 和桌面端使用同一用户和会话目录。某些终端或沙箱会在命令结束时清理子进程。首次使用前，务必在目标 App 中做一次上面的一分钟试用，确认结束本轮后仍能收到新回复。自动化测试使用模拟 CLI，不验证桌面端。
 
-## 先试一次，不用 GPU
+## 只检查探针，不发消息
 
-在安装后的 Skill 目录运行下面的命令。示例只在临时目录中模拟结果文件出现，不会注册后台任务或向 App 发消息。
+macOS 下运行以下命令。示例只在临时目录中模拟结果文件出现，不会注册后台任务或向 App 发消息。
 
 ```bash
 cd "$HOME/.codex/skills/experiment-watcher"
@@ -81,10 +99,6 @@ try {
 } finally { Pop-Location }
 ```
 
-要演示真实唤醒，在负责测试的 Codex 对话中发送下面的指令。此步骤会实际投递测试消息。
-
-> 请在一个新的临时目录中，用 $experiment-watcher 自带的 examples/demo.py 挂载一次模拟监控。使用唯一任务 ID，加 --simulation --hours 0.1 --interval 10。首检应为 running。安排一个独立后台任务在 60 秒后在该目录创建 .demo-complete 文件。告诉我目录和任务 ID，随即结束本轮，等原对话收到 EW- 开头的回执标记。不要启动训练。
-
 ## 查看和停止
 
 让原对话在挂载时的工作目录运行以下命令，替换 run-id。取消只停止尚未派发的监控，不停止训练。
@@ -110,4 +124,8 @@ python -B $W status run-id
 
 ## 开发与测试
 
-在仓库根目录运行 `python3 -B -m unittest discover -s tests -v`。离线测试使用临时文件和模拟队列，不触碰真实对话或运行中的实验。
+在仓库根目录运行 `python3 -B -m unittest discover -s tests -v`，Windows 用 `python` 替换 `python3`。离线测试使用临时文件和模拟队列，不触碰真实对话或运行中的实验。
+
+## 许可
+
+本项目采用 [MIT 许可证](LICENSE)。
