@@ -62,7 +62,15 @@ def save(folder, **changes):
         json.dump(state, f, indent=2)
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp, path)
+    try:
+        os.replace(tmp, path)
+    except OSError as exc:
+        try:
+            if PLATFORM != "windows" or getattr(exc, "winerror", None) != 17:
+                raise
+            backend.replace_state(tmp)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def probe(path, timeout, strict=False):

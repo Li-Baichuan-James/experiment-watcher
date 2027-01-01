@@ -24,6 +24,23 @@ class WatchTests(unittest.TestCase):
     def state(self):
         return json.loads((self.folder / "state.json").read_text())
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows rename fallback")
+    def test_state_replace_winerror_17(self):
+        with patch.object(watch.os, "replace", side_effect=OSError(0, "different device", None, 17)):
+            watch.save(self.folder, job="demo", status="running")
+            watch.save(self.folder, status="complete")
+        self.assertEqual(self.state()["job"], "demo")
+        self.assertEqual(self.state()["status"], "complete")
+        self.assertFalse(list(self.folder.glob("state.*.tmp")))
+
+    def test_state_replace_other_error(self):
+        watch.save(self.folder, job="demo", status="running")
+        with patch.object(watch.os, "replace", side_effect=PermissionError("denied")):
+            with self.assertRaises(PermissionError):
+                watch.save(self.folder, status="complete")
+        self.assertEqual(self.state()["status"], "running")
+        self.assertFalse(list(self.folder.glob("state.*.tmp")))
+
     def test_probe(self):
         probe = self.folder / "probe.py"
         for state in watch.STATES:
